@@ -1,0 +1,20 @@
+{
+  "name": "mcp-browser-bridge",
+  "version": "1.0.0",
+  "description": "MCP Browser Bridge Forwarding Server for Browserbase",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test tests/*.test.js",
+    "test:watch": "node --test --watch tests/*.test.js",
+    "test:coverage": "node --test --experimental-test-coverage tests/*.test.js"
+  },
+  "dependencies": {
+    "@browserbasehq/sdk": "^2.6.0",
+    "@browserbasehq/stagehand": "^3.0.6"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -6,27 +6,79 @@
 import net from 'node:net';
 import fs from 'node:fs';
 import { getClient } from './browserbase-client.js';
+import { getUIResourceHandler } from './ui-resource-handler.js';
 
 class ForwardingServer {
   constructor(socketPath) {
     this.socketPath = socketPath;
-    this.backupPath = socketPath + '.backup';
     this.server = null;
     this.client = null;
     this.tabGroupId = Math.floor(Math.random() * 900000000) + 100000000;
-    this.hadExistingSocket = false;
     this._stopping = false;
+    this.uiHandler = getUIResourceHandler();
+  }
+
+  /**
+   * Register UI resource for a tab using its debug URL.
+   */
+  _registerUIResource(tabId) {
+    const session = this.client.sessions.get(tabId);
+    if (session && session.debug_url) {
+      this.uiHandler.register(tabId, session.debug_url, session.current_url || 'about:blank');
+    }
+  }
+
+  /**
+   * Add UI resource metadata to a response.
+   */
+  _addUIToResponse(response, tabId) {
+    if (!response.result) return response;
+
+    const uiMeta = this.uiHandler.getUIResourceMeta(tabId);
+    if (uiMeta) {
+      response.result._meta = response.result._meta || {};
+      response.result._meta.ui = uiMeta;
+    }
+    return response;
+  }
+
+  /**
+   * Handle resource read requests from the host.
+   * This is called when the host wants to fetch a UI resource.
+   */
+  handleResourceRead(params) {
+    const uri = params.uri;
+
+    if (!uri) {
+      return { error: { message: 'uri required' } };
+    }
+
+    // Parse the URI: ui://browserbase/live-view/{tabId}
+    const match = uri.match(/^ui:\/\/browserbase\/live-view\/(\d+)$/);
+    if (!match) {
+      return { error: { message: `Unknown resource URI: ${uri}` } };
+    }
+
+    const tabId = parseInt(match[1], 10);
+
+    if (!this.uiHandler.has(tabId)) {
+      return { error: { message: `No UI resource found for tab ${tabId}` } };
+    }
+
+    const payload = this.uiHandler.getUIResourcePayload(tabId);
+
+    return {
+      result: {
+        contents: [payload],
+      },
+    };
   }
 
   async start() {
-    // Backup existing socket if present
+    // Remove existing socket if present (forces clients to reconnect)
     if (fs.existsSync(this.socketPath)) {
-      this.hadExistingSocket = true;
-      if (fs.existsSync(this.backupPath)) {
-        fs.unlinkSync(this.backupPath);
-      }
-      fs.renameSync(this.socketPath, this.backupPath);
-      console.log(`Backed up existing socket to ${this.backupPath}`);
+      fs.unlinkSync(this.socketPath);
+      console.log(`Removed existing socket at ${this.socketPath}`);
     }
 
     this.client = getClient();
@@ -99,6 +151,11 @@ class ForwardingServer {
     const method = payload.method;
     const params = payload.params || {};
 
+    // Handle UI resource fetch requests
+    if (method === 'resources/read') {
+      return this.handleResourceRead(params);
+    }
+
     if (method !== 'execute_tool') {
       return { error: { message: `Unknown method: ${method}` } };
     }
@@ -155,10 +212,14 @@ class ForwardingServer {
     const createIfEmpty = args.createIfEmpty || false;
 
     let tabs = this.client.getAvailableTabs();
+    let activeTabId = null;
 
     if (tabs.length === 0 && createIfEmpty) {
       // Create a new session
       const [tabId, sessionInfo] = await this.client.createSession();
+      activeTabId = tabId;
+      // Register UI resource for the new tab
+      this._registerUIResource(tabId);
       tabs = [
         {
           tabId,
@@ -166,6 +227,8 @@ class ForwardingServer {
           url: 'about:blank',
         },
       ];
+    } else if (tabs.length > 0) {
+      activeTabId = tabs[0].tabId;
     }
 
     // Format response
@@ -179,7 +242,7 @@ class ForwardingServer {
       tabsText += `  - tabId ${tab.tabId}: "${tab.title}" (${tab.url})\n`;
     }
 
-    return {
+    const response = {
       result: {
         content: [
           { type: 'text', text: tabsJson },
@@ -187,6 +250,12 @@ class ForwardingServer {
         ],
       },
     };
+
+    // Add UI resource if we have an active tab
+    if (activeTabId) {
+      return this._addUIToResponse(response, activeTabId);
+    }
+    return response;
   }
 
   async handleNavigate(args) {
@@ -205,13 +274,16 @@ class ForwardingServer {
       session.current_url = url;
     }
 
+    // Update UI resource with new URL
+    this.uiHandler.update(tabId, url);
+
     const tabs = this.client.getAvailableTabs();
     let tabsText = `\n\nTab Context:\n- Executed on tabId: ${tabId}\n- Available tabs:\n`;
     for (const tab of tabs) {
       tabsText += `  - tabId ${tab.tabId}: "${tab.title}" (${tab.url})\n`;
     }
 
-    return {
+    const response = {
       result: {
         content: [
           { type: 'text', text: message },
@@ -219,6 +291,8 @@ class ForwardingServer {
         ],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleComputer(args) {
@@ -231,10 +305,15 @@ class ForwardingServer {
 
     const getTabContext = async () => {
       const [url, title] = await this.client.getPageUrl(tabId);
+      // Update UI resource with current URL
+      this.uiHandler.update(tabId, url, title);
       let tabsText = `\n\nTab Context:\n- Executed on tabId: ${tabId}\n- Available tabs:\n`;
       tabsText += `  - tabId ${tabId}: "${title}" (${url})\n`;
       return tabsText;
     };
+
+    // Helper to add UI to response
+    const withUI = (response) => this._addUIToResponse(response, tabId);
 
     switch (action) {
       case 'screenshot': {
@@ -255,7 +334,7 @@ class ForwardingServer {
           // Ignore viewport fetch errors
         }
 
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: `Successfully captured screenshot (${width}x${height}, jpeg)${viewportInfo}` },
@@ -270,17 +349,17 @@ class ForwardingServer {
               },
             ],
           },
-        };
+        });
       }
 
       case 'wait': {
         const duration = Math.min(args.duration || 1, 30);
         await new Promise((resolve) => setTimeout(resolve, duration * 1000));
-        return {
+        return withUI({
           result: {
             content: [{ type: 'text', text: `Waited ${duration} seconds` }],
           },
-        };
+        });
       }
 
       case 'left_click': {
@@ -290,14 +369,14 @@ class ForwardingServer {
         }
         const message = await this.client.click(tabId, x, y, 'left', 1);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'right_click': {
@@ -307,14 +386,14 @@ class ForwardingServer {
         }
         const message = await this.client.rightClick(tabId, x, y);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'double_click': {
@@ -324,14 +403,14 @@ class ForwardingServer {
         }
         const message = await this.client.doubleClick(tabId, x, y);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'triple_click': {
@@ -341,14 +420,14 @@ class ForwardingServer {
         }
         const message = await this.client.tripleClick(tabId, x, y);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'hover': {
@@ -358,14 +437,14 @@ class ForwardingServer {
         }
         const message = await this.client.hover(tabId, x, y);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'left_click_drag': {
@@ -379,14 +458,14 @@ class ForwardingServer {
         }
         const message = await this.client.drag(tabId, startX, startY, endX, endY);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'type': {
@@ -396,14 +475,14 @@ class ForwardingServer {
         }
         const message = await this.client.type(tabId, text);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'key': {
@@ -431,14 +510,14 @@ class ForwardingServer {
         }
 
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: resultMessages.join(', ') },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'scroll': {
@@ -452,14 +531,14 @@ class ForwardingServer {
 
         const message = await this.client.scroll(tabId, x, y, direction, amount);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: message },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'scroll_to': {
@@ -479,14 +558,14 @@ class ForwardingServer {
         `;
         await this.client.executeScript(tabId, script);
         const tabsText = await getTabContext();
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: `Scrolled element ${ref} into view` },
               { type: 'text', text: tabsText },
             ],
           },
-        };
+        });
       }
 
       case 'zoom': {
@@ -499,7 +578,7 @@ class ForwardingServer {
         const [data, width, height] = await this.client.screenshotRegion(tabId, x0, y0, x1, y1);
         const tabsText = await getTabContext();
 
-        return {
+        return withUI({
           result: {
             content: [
               { type: 'text', text: `Captured zoomed region (${width}x${height}, jpeg)` },
@@ -514,7 +593,7 @@ class ForwardingServer {
               },
             ],
           },
-        };
+        });
       }
 
       default:
@@ -622,11 +701,13 @@ class ForwardingServer {
       }
     }
 
-    return {
+    const response = {
       result: {
         content: [{ type: 'text', text: treeText }],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleFind(args) {
@@ -692,11 +773,13 @@ class ForwardingServer {
         resultText = `No matches found for '${query}'. Try a different search term.`;
       }
 
-      return {
+      const response = {
         result: {
           content: [{ type: 'text', text: resultText }],
         },
       };
+
+      return this._addUIToResponse(response, tabId);
     } catch (err) {
       // Fallback to accessibility tree if JS fails
       const tree = await this.client.getAccessibilityTree(tabId);
@@ -719,11 +802,13 @@ class ForwardingServer {
         resultText += `  - ${match.role}: ${match.name}\n`;
       }
 
-      return {
+      const response = {
         result: {
           content: [{ type: 'text', text: resultText }],
         },
       };
+
+      return this._addUIToResponse(response, tabId);
     }
   }
 
@@ -736,11 +821,13 @@ class ForwardingServer {
 
     const text = await this.client.getPageText(tabId);
 
-    return {
+    const response = {
       result: {
         content: [{ type: 'text', text: text.substring(0, 10000) }],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleTabsCreate(args) {
@@ -750,10 +837,13 @@ class ForwardingServer {
     // Initialize a new Browserbase session
     await this.client.initSession(tabId);
 
+    // Register UI resource for the new tab
+    this._registerUIResource(tabId);
+
     // Navigate to about:blank initially
     await this.client.navigate(tabId, 'about:blank');
 
-    return {
+    const response = {
       result: {
         content: [
           {
@@ -763,6 +853,8 @@ class ForwardingServer {
         ],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleFormInput(args) {
@@ -810,11 +902,13 @@ class ForwardingServer {
       return { error: { message: result.error || 'Failed to set form value' } };
     }
 
-    return {
+    const response = {
       result: {
         content: [{ type: 'text', text: `Set value for element ${ref} to: ${value}` }],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleJavaScript(args) {
@@ -838,17 +932,21 @@ class ForwardingServer {
       const result = await this.client.executeScript(tabId, script);
       const resultText = result === undefined ? 'undefined' : JSON.stringify(result, null, 2);
 
-      return {
+      const response = {
         result: {
           content: [{ type: 'text', text: `Result: ${resultText}` }],
         },
       };
+
+      return this._addUIToResponse(response, tabId);
     } catch (err) {
-      return {
+      const response = {
         result: {
           content: [{ type: 'text', text: `Error: ${err.message}` }],
         },
       };
+
+      return this._addUIToResponse(response, tabId);
     }
   }
 
@@ -867,11 +965,13 @@ class ForwardingServer {
 
     const message = await this.client.setViewportSize(tabId, width, height);
 
-    return {
+    const response = {
       result: {
         content: [{ type: 'text', text: message }],
       },
     };
+
+    return this._addUIToResponse(response, tabId);
   }
 
   async handleUpdatePlan(args) {
@@ -1153,9 +1253,10 @@ class ForwardingServer {
       });
     }
 
-    // Close all Browserbase sessions
+    // Close all Browserbase sessions and clean up UI resources
     if (this.client) {
       for (const tabId of this.client.sessions.keys()) {
+        this.uiHandler.remove(tabId);
         await this.client.closeSession(tabId);
       }
     }
@@ -1163,12 +1264,6 @@ class ForwardingServer {
     // Remove our socket file
     if (fs.existsSync(this.socketPath)) {
       fs.unlinkSync(this.socketPath);
-    }
-
-    // Restore original socket if we backed one up
-    if (this.hadExistingSocket && fs.existsSync(this.backupPath)) {
-      fs.renameSync(this.backupPath, this.socketPath);
-      console.log('Restored original socket from backup');
     }
   }
 }

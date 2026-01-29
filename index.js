@@ -16,7 +16,24 @@
 
 import os from 'node:os';
 import fs from 'node:fs';
+import Browserbase from '@browserbasehq/sdk';
 import { ForwardingServer } from './forwarding-server.js';
+
+async function killExistingSessions(apiKey, projectId) {
+  const bb = new Browserbase({ apiKey });
+  try {
+    const sessions = await bb.sessions.list({ status: 'RUNNING' });
+    if (sessions.length > 0) {
+      console.log(`Killing ${sessions.length} existing Browserbase session(s)...`);
+      for (const s of sessions) {
+        await bb.sessions.update(s.id, { status: 'REQUEST_RELEASE', projectId });
+      }
+      console.log('Done');
+    }
+  } catch (err) {
+    console.warn('Warning: Failed to clean up existing sessions:', err.message);
+  }
+}
 
 function getDefaultSocketPath() {                                                               
   const tmpdir = '/tmp';                                                                        
@@ -34,7 +51,7 @@ function getDefaultSocketPath() {
     // directory doesn't exist                                                                  
   }                                                                                             
   fs.mkdirSync(socket_dir, { recursive: true });                                                
-  const socket_file = `${socket_dir}/mcp_browser_bridge.sock`;                                  
+  const socket_file = `${socket_dir}/3.sock`;                                  
   fs.closeSync(fs.openSync(socket_file, 'w'));                                                  
   return socket_file;                                                                           
 }
@@ -56,6 +73,9 @@ async function main() {
 
   // Get socket path
   const socketPath = process.env.MCP_SOCKET_PATH || getDefaultSocketPath();
+
+  // Kill any existing Browserbase sessions
+  await killExistingSessions(apiKey, projectId);
 
   console.log('Starting MCP Browser Bridge Forwarding Server');
   console.log(`  Socket: ${socketPath}`);

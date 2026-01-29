@@ -27,29 +27,38 @@ class BrowserbaseClient {
   }
 
   async _initializeSession(tabId) {
-    // Create Stagehand instance with Browserbase
+    // Create Stagehand instance - use LOCAL for development, BROWSERBASE for production
+    const useLocal = process.env.USE_LOCAL_BROWSER === 'true';
+
     const stagehand = new Stagehand({
-      env: 'BROWSERBASE',
-      apiKey: this.apiKey,
-      projectId: this.projectId,
-      browserbaseSessionCreateParams: {
-        keepAlive: true,
-        timeout: 21600, // 6 hours in seconds
-      },
+      env: useLocal ? 'LOCAL' : 'BROWSERBASE',
+      ...(useLocal ? {
+        headless: false, // Show browser window in local mode
+      } : {
+        apiKey: this.apiKey,
+        projectId: this.projectId,
+        browserbaseSessionCreateParams: {
+          keepAlive: true,
+          timeout: 21600, // 6 hours in seconds
+        },
+      }),
     });
 
     await stagehand.init();
 
-    const sessionId = stagehand.browserbaseSessionID;
+    const sessionId = useLocal ? `local-${tabId}` : stagehand.browserbaseSessionID;
 
-    // Get debug URL from Browserbase SDK
-    let debugUrl = stagehand.browserbaseDebugURL || '';
-    if (!debugUrl) {
-      try {
-        const debugInfo = await this.bb.sessions.debug(sessionId);
-        debugUrl = debugInfo.debuggerFullscreenUrl;
-      } catch (err) {
-        console.error('Failed to get debug URL:', err.message);
+    // Get debug URL (only available in Browserbase mode)
+    let debugUrl = '';
+    if (!useLocal) {
+      debugUrl = stagehand.browserbaseDebugURL || '';
+      if (!debugUrl) {
+        try {
+          const debugInfo = await this.bb.sessions.debug(sessionId);
+          debugUrl = debugInfo.debuggerFullscreenUrl;
+        } catch (err) {
+          console.error('Failed to get debug URL:', err.message);
+        }
       }
     }
 
